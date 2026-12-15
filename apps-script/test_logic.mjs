@@ -54,9 +54,10 @@ function test(name, fn) {
 console.log('Running IronLedger Apps Script thin-bridge & Withings tests...\n');
 
 // 1. Code.gs VM parse & thin-bridge surface verification
-test('Code.gs parses cleanly in VM and exposes HTTP + sheet handlers', () => {
+test('Code.gs & Withings.gs parse cleanly in VM and expose HTTP, sheet, and standalone Withings handlers', () => {
   const requiredFns = [
     'onOpen',
+    'getSpreadsheet_',
     'doGet',
     'doPost',
     'buildBootstrapPayload_',
@@ -71,11 +72,27 @@ test('Code.gs parses cleanly in VM and exposes HTTP + sheet handlers', () => {
     'handleSaveRoutines_',
     'handleDeleteNutrition_',
     'handleLogWorkoutSets_',
-    'handleLogNutrition_'
+    'handleLogNutrition_',
+    'buildWithingsAuthUrl_',
+    'handleWithingsAuthWeb_',
+    'installWithingsDailyTriggerCore_'
   ];
   for (const fn of requiredFns) {
     assert.equal(typeof sandbox[fn], 'function', `Expected ${fn} to be a function`);
   }
+});
+
+test('appsscript.json grants full spreadsheets scope for standalone openById()', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'appsscript.json'), 'utf8'));
+  assert.ok(manifest.oauthScopes.includes('https://www.googleapis.com/auth/spreadsheets'));
+  assert.equal(manifest.oauthScopes.includes('https://www.googleapis.com/auth/spreadsheets.currentonly'), false);
+});
+
+test('Zero bare SpreadsheetApp.getActiveSpreadsheet() calls outside getSpreadsheet_()', () => {
+  const codeMatches = codeSrc.match(/SpreadsheetApp\.getActiveSpreadsheet\s*\(/g) || [];
+  const withingsMatches = withingsSrc.match(/SpreadsheetApp\.getActiveSpreadsheet\s*\(/g) || [];
+  assert.equal(codeMatches.length, 1, 'Code.gs should call getActiveSpreadsheet() only once inside getSpreadsheet_()');
+  assert.equal(withingsMatches.length, 0, 'Withings.gs must use getSpreadsheet_() instead of getActiveSpreadsheet()');
 });
 
 test('Apps Script has zero lean-bulk math (LeanBulk.gs removed, no server-side recompute)', () => {
@@ -417,6 +434,185 @@ test('handleLogWeight_ writes Weight_Log!A:E and persists optional payload.weekl
   assert.equal(res.weightLog[0].rolling_7d_avg, 76.5);
   assert.equal(summaryWritten.length, 1);
   assert.equal(summaryWritten[0][3], '');
+});
+
+// 4. Standalone Apps Script & Web App Withings setup tests
+test('getSpreadsheet_() uses active sheet when bound, falls back to trimmed SPREADSHEET_ID, and throws when missing', () => {
+  const activeMock = { kind: 'active' };
+  const openedIds = [];
+  let propStore = {};
+
+  sandbox.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (Object.prototype.hasOwnProperty.call(propStore, k) ? propStore[k] : null),
+      setProperty: (k, v) => { propStore[k] = v; }
+    })
+  };
+
+  // Case 1: container-bound
+  sandbox.SpreadsheetApp = {
+    flush() {},
+    getActiveSpreadsheet: () => activeMock,
+    openById: (id) => { openedIds.push(id); return { kind: 'opened', id }; }
+  };
+  assert.equal(sandbox.getSpreadsheet_(), activeMock);
+  assert.equal(openedIds.length, 0);
+
+  // Case 2: standalone with SPREADSHEET_ID (padded with whitespace)
+  sandbox.SpreadsheetApp.getActiveSpreadsheet = () => null;
+  propStore = { SPREADSHEET_ID: '  sheet_id_example_123  ' };
+  const opened = sandbox.getSpreadsheet_();
+  assert.equal(opened.kind, 'opened');
+  assert.equal(opened.id, 'sheet_id_example_123');
+  assert.deepEqual(openedIds, ['sheet_id_example_123']);
+
+  // Case 3: standalone without SPREADSHEET_ID
+  propStore = {};
+  assert.throws(
+    () => sandbox.getSpreadsheet_(),
+    /Spreadsheet not linked\. Set SPREADSHEET_ID in Script Properties \(or bind this script to your Sheet\)\./
+  );
+});
+
+test('buildWithingsAuthUrl_() persists CSRF state and builds Withings OAuth2 URL', () => {
+  const propStore = {
+    WITHINGS_CLIENT_ID: 'client_demo_id',
+    WITHINGS_CLIENT_SECRET: 'client_demo_secret',
+    WEB_APP_URL: 'https://script.google.com/macros/s/demo/exec'
+  };
+  sandbox.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (Object.prototype.hasOwnProperty.call(propStore, k) ? propStore[k] : null),
+      setProperty: (k, v) => { propStore[k] = v; }
+    })
+  };
+  sandbox.Utilities.getUuid = () => 'uuid-csrf-1234';
+
+  const info = sandbox.buildWithingsAuthUrl_();
+  assert.equal(propStore.WITHINGS_OAUTH_STATE, 'uuid-csrf-1234');
+  assert.equal(info.redirectUri, 'https://script.google.com/macros/s/demo/exec?action=withings_callback');
+  assert.ok(info.authUrl.startsWith('https://account.withings.com/oauth2_user/authorize2?'));
+  assert.ok(info.authUrl.includes('client_id=client_demo_id'));
+  assert.ok(info.authUrl.includes('state=uuid-csrf-1234'));
+  assert.ok(info.authUrl.includes('scope=user.metrics'));
+  assert.ok(info.authUrl.includes(encodeURIComponent(info.redirectUri)));
+});
+
+test('doGet(action=withings_auth) is token-gated and handleWithingsAuthWeb_() renders dark HTML without SpreadsheetApp.getUi()', () => {
+  const propStore = {
+    API_SECRET: 'il_test_secret',
+    WITHINGS_CLIENT_ID: 'client_demo_id',
+    WITHINGS_CLIENT_SECRET: 'client_demo_secret',
+    WEB_APP_URL: 'https://script.google.com/macros/s/demo/exec'
+  };
+  sandbox.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (Object.prototype.hasOwnProperty.call(propStore, k) ? propStore[k] : null),
+      setProperty: (k, v) => { propStore[k] = v; }
+    })
+  };
+  sandbox.Utilities.getUuid = () => 'uuid-web-5678';
+  sandbox.ContentService = {
+    MimeType: { JSON: 'application/json' },
+    createTextOutput: (text) => ({
+      _text: text,
+      setMimeType() { return this; }
+    })
+  };
+  sandbox.HtmlService = {
+    createHtmlOutput: (html) => ({
+      _html: html,
+      _title: '',
+      setTitle(t) { this._title = t; return this; }
+    })
+  };
+
+  // Unauthorized request must fail
+  const unauthRes = sandbox.doGet({ parameter: { action: 'withings_auth', token: 'wrong' } });
+  const unauthJson = JSON.parse(unauthRes._text);
+  assert.equal(unauthJson.ok, false);
+  assert.match(unauthJson.error, /Unauthorized/);
+
+  // Authorized request renders HTML page with Authorize Withings button and redirectUri
+  const authHtml = sandbox.doGet({ parameter: { action: 'withings_auth', token: 'il_test_secret' } });
+  assert.ok(authHtml._html.includes('Authorize Withings'));
+  assert.ok(authHtml._html.includes('https://script.google.com/macros/s/demo/exec?action=withings_callback'));
+  assert.ok(authHtml._html.includes('#0b0f17'));
+
+  // Missing credentials renders clear setup message instead of crashing
+  delete propStore.WITHINGS_CLIENT_ID;
+  const missingHtml = sandbox.handleWithingsAuthWeb_();
+  assert.ok(missingHtml._html.includes('WITHINGS_CLIENT_ID'));
+  assert.ok(missingHtml._html.includes('WITHINGS_CLIENT_SECRET'));
+  assert.ok(missingHtml._html.includes('WEB_APP_URL'));
+});
+
+test('installWithingsDailyTriggerCore_() and doPost(install_withings_trigger) replace trigger without SpreadsheetApp.getUi()', () => {
+  const deleted = [];
+  const created = [];
+  const existingTriggers = [
+    { id: 't1', getHandlerFunction: () => 'scheduledDailyWithingsSync' },
+    { id: 't2', getHandlerFunction: () => 'someOtherTrigger' }
+  ];
+
+  sandbox.ScriptApp = {
+    getProjectTriggers: () => existingTriggers,
+    deleteTrigger: (t) => deleted.push(t.id),
+    newTrigger: (fnName) => {
+      const cfg = { fnName };
+      const builder = {
+        timeBased() { cfg.timeBased = true; return builder; },
+        everyDays(n) { cfg.everyDays = n; return builder; },
+        atHour(h) { cfg.atHour = h; return builder; },
+        inTimezone(tz) { cfg.inTimezone = tz; return builder; },
+        create() { created.push(cfg); return cfg; }
+      };
+      return builder;
+    }
+  };
+  sandbox.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (k === 'API_SECRET' ? 'il_test_secret' : k === 'SPREADSHEET_ID' ? 'sheet_abc' : null)
+    })
+  };
+  sandbox.SpreadsheetApp = {
+    flush() {},
+    getActiveSpreadsheet: () => null,
+    openById: (id) => ({ id })
+  };
+  sandbox.LockService = {
+    getScriptLock: () => ({ waitLock() {}, releaseLock() {} })
+  };
+  sandbox.ContentService = {
+    MimeType: { JSON: 'application/json' },
+    createTextOutput: (text) => ({
+      _text: text,
+      setMimeType() { return this; }
+    })
+  };
+
+  const postRes = sandbox.doPost({
+    postData: {
+      contents: JSON.stringify({
+        action: 'install_withings_trigger',
+        payload: {},
+        token: 'il_test_secret'
+      })
+    }
+  });
+  const parsed = JSON.parse(postRes._text);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.action, 'install_withings_trigger');
+  assert.deepEqual(parsed.result, { installed: true, hour: 10, timezone: 'Europe/Berlin' });
+  assert.deepEqual(deleted, ['t1']);
+  assert.equal(created.length, 1);
+  assert.deepEqual(created[0], {
+    fnName: 'scheduledDailyWithingsSync',
+    timeBased: true,
+    everyDays: 1,
+    atHour: 10,
+    inTimezone: 'Europe/Berlin'
+  });
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

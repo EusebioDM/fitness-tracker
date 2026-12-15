@@ -52,6 +52,7 @@ interface FitnessContextValue {
   updateConfig: (updates: Partial<FitnessConfig>) => Promise<void>;
   applyWeeklyAdjustment: (calories: number) => Promise<void>;
   syncWithings: (backfill?: boolean) => Promise<void>;
+  installWithingsTrigger: () => Promise<void>;
 }
 
 const FitnessContext = createContext<FitnessContextValue | null>(null);
@@ -557,6 +558,30 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [settings, syncWithSettings, showToast],
   );
 
+  const installWithingsTrigger = useCallback(async () => {
+    if (settings.demoMode || !settings.apiUrl || !settings.apiToken) {
+      showToast('Connect your live Apps Script backend first to enable daily Withings sync.', 'info');
+      return;
+    }
+    try {
+      const res = await postMutation<{ installed?: boolean; hour?: number; timezone?: string }>(
+        settings.apiUrl,
+        settings.apiToken,
+        'install_withings_trigger',
+        {},
+      );
+      const hour = res.result?.hour ?? 10;
+      const tz = res.result?.timezone ?? 'Europe/Berlin';
+      showToast(
+        `Daily Withings sync enabled (${String(hour).padStart(2, '0')}:00 ${tz})`,
+        'success',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg, 'error');
+    }
+  }, [settings, showToast]);
+
   const value = useMemo<FitnessContextValue>(
     () => ({
       data,
@@ -579,6 +604,7 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateConfig,
       applyWeeklyAdjustment,
       syncWithings,
+      installWithingsTrigger,
     }),
     [
       data,
@@ -601,6 +627,7 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateConfig,
       applyWeeklyAdjustment,
       syncWithings,
+      installWithingsTrigger,
     ],
   );
 

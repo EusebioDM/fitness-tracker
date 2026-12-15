@@ -82,7 +82,7 @@ export function computeE1RM(weightKg: number, reps: number, rpe?: number): numbe
 }
 
 /**
- * Trailing 7-day rolling weight averages (matches LeanBulk.gs 1:1).
+ * Trailing 7-day rolling weight averages.
  */
 export function computeRolling7dAvg(entries: WeightEntry[]): WeightEntry[] {
   const sorted = entries
@@ -117,7 +117,7 @@ function clamp(val: number, min: number, max: number): number {
 }
 
 /**
- * Client-side weekly lean-bulk summary preview (matches LeanBulk.gs 1:1).
+ * Weekly lean-bulk summary and adaptive calorie recommendation.
  */
 export function computeWeeklySummaries(
   weightLog: WeightEntry[],

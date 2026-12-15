@@ -120,6 +120,7 @@ export type MutationAction =
   | 'log_weight'
   | 'update_config'
   | 'sync_withings'
+  | 'install_withings_trigger'
   | 'apply_weekly_adjustment'
   | 'write_weekly_summary';
 

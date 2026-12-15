@@ -88,12 +88,25 @@ function parseWithingsMeasureGroups(measuregrps, formatDateFn) {
 }
 
 /**
+ * Escape HTML special characters for safe interpolation in HtmlService pages.
+ */
+function escapeHtml_(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
  * Get the deployed Web App redirect URI for Withings OAuth callback.
  */
 function getWithingsRedirectUri_() {
   var props = PropertiesService.getScriptProperties();
   var customUrl = props.getProperty('WEB_APP_URL');
-  var baseUrl = customUrl || ScriptApp.getService().getUrl();
+  var trimmedCustom = customUrl ? String(customUrl).trim() : '';
+  var baseUrl = trimmedCustom || ScriptApp.getService().getUrl();
   if (!baseUrl) {
     throw new Error('Deploy the Apps Script Web App first and save WEB_APP_URL in Script Properties.');
   }
@@ -101,25 +114,21 @@ function getWithingsRedirectUri_() {
 }
 
 /**
- * Open a modal dialog in Google Sheets with the Withings OAuth2 authorization link.
+ * Generate and store a fresh CSRF state parameter and build the Withings OAuth2 URL.
+ * Shared by both startWithingsAuth() (Sheet modal) and handleWithingsAuthWeb_() (standalone Web App).
  */
-function startWithingsAuth() {
+function buildWithingsAuthUrl_() {
   var props = PropertiesService.getScriptProperties();
   var clientId = props.getProperty('WITHINGS_CLIENT_ID');
   var clientSecret = props.getProperty('WITHINGS_CLIENT_SECRET');
   if (!clientId || !clientSecret) {
-    SpreadsheetApp.getUi().alert(
-      'Missing Withings Credentials',
-      'Set WITHINGS_CLIENT_ID, WITHINGS_CLIENT_SECRET, and WEB_APP_URL in Project Settings -> Script Properties first.',
-      SpreadsheetApp.getUi().ButtonSet.OK
-    );
-    return;
+    throw new Error('Set WITHINGS_CLIENT_ID, WITHINGS_CLIENT_SECRET, and WEB_APP_URL in Project Settings -> Script Properties first.');
   }
 
+  var redirectUri = getWithingsRedirectUri_();
   var state = Utilities.getUuid();
   props.setProperty('WITHINGS_OAUTH_STATE', state);
 
-  var redirectUri = getWithingsRedirectUri_();
   var authUrl = WITHINGS_AUTH_URL
     + '?response_type=code'
     + '&client_id=' + encodeURIComponent(clientId)
@@ -127,11 +136,75 @@ function startWithingsAuth() {
     + '&scope=' + encodeURIComponent('user.metrics')
     + '&redirect_uri=' + encodeURIComponent(redirectUri);
 
+  return {
+    authUrl: authUrl,
+    redirectUri: redirectUri
+  };
+}
+
+/**
+ * Standalone Web App HTML page for starting Withings OAuth2 without needing the Google Sheet menu.
+ * Accessed via GET ?action=withings_auth&token=<API_SECRET>.
+ */
+function handleWithingsAuthWeb_() {
+  var pageBaseStart = '<!DOCTYPE html><html><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<title>Connect Withings — IronLedger</title>'
+    + '<style>'
+    + 'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px;box-sizing:border-box;}'
+    + '.card{width:100%;max-width:480px;background:#111827;border:1px solid #1f2937;border-radius:16px;padding:28px;box-shadow:0 20px 40px rgba(0,0,0,0.45);}'
+    + 'h1{margin:0 0 12px;font-size:22px;color:#f9fafb;}'
+    + 'p{margin:0 0 16px;line-height:1.55;color:#9ca3af;font-size:14px;}'
+    + '.btn{display:inline-block;padding:12px 20px;background:#10b981;color:#052e16;text-decoration:none;border-radius:10px;font-weight:700;font-size:15px;}'
+    + '.btn:hover{background:#34d399;}'
+    + '.code-box{background:#0b0f17;border:1px solid #1f2937;border-radius:10px;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#d1d5db;word-break:break-all;}'
+    + '.err{background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#fca5a5;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.5;}'
+    + '</style></head><body><div class="card">';
+  var pageBaseEnd = '</div></body></html>';
+
+  try {
+    var info = buildWithingsAuthUrl_();
+    var body = '<h1>Connect Withings Scale</h1>'
+      + '<p>Authorize <strong style="color:#f9fafb;">IronLedger</strong> to read weight &amp; body fat (<code>user.metrics</code>) from your Withings account.</p>'
+      + '<p><a class="btn" href="' + escapeHtml_(info.authUrl) + '" target="_top" rel="noopener noreferrer">Authorize Withings</a></p>'
+      + '<p style="margin-bottom:6px;font-size:12px;color:#6b7280;">Callback URI (must match your Withings Developer App):</p>'
+      + '<div class="code-box">' + escapeHtml_(info.redirectUri) + '</div>';
+
+    return HtmlService.createHtmlOutput(pageBaseStart + body + pageBaseEnd)
+      .setTitle('Connect Withings — IronLedger');
+  } catch (err) {
+    var msg = err && err.message ? err.message : String(err);
+    var errBody = '<h1>Withings Setup Incomplete</h1>'
+      + '<p>Configure the following keys in Apps Script <strong style="color:#f9fafb;">Project Settings &rarr; Script Properties</strong> before connecting:</p>'
+      + '<div class="code-box" style="margin-bottom:16px;">WITHINGS_CLIENT_ID<br>WITHINGS_CLIENT_SECRET<br>WEB_APP_URL</div>'
+      + '<div class="err">' + escapeHtml_(msg) + '</div>';
+
+    return HtmlService.createHtmlOutput(pageBaseStart + errBody + pageBaseEnd)
+      .setTitle('Withings Setup Incomplete — IronLedger');
+  }
+}
+
+/**
+ * Open a modal dialog in Google Sheets with the Withings OAuth2 authorization link.
+ */
+function startWithingsAuth() {
+  var info;
+  try {
+    info = buildWithingsAuthUrl_();
+  } catch (err) {
+    SpreadsheetApp.getUi().alert(
+      'Missing Withings Credentials',
+      err && err.message ? err.message : String(err),
+      SpreadsheetApp.getUi().ButtonSet.OK
+    );
+    return;
+  }
+
   var html = HtmlService.createHtmlOutput(
     '<div style="font-family:sans-serif;padding:12px;line-height:1.5;">'
     + '<p>Click below to authorize <b>IronLedger</b> to read weight & body fat from your Withings account:</p>'
-    + '<p><a href="' + authUrl + '" target="_blank" style="display:inline-block;padding:10px 16px;background:#10b981;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Authorize Withings</a></p>'
-    + '<p style="font-size:12px;color:#666;">Callback URL configured:<br><code>' + redirectUri + '</code></p>'
+    + '<p><a href="' + escapeHtml_(info.authUrl) + '" target="_blank" style="display:inline-block;padding:10px 16px;background:#10b981;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Authorize Withings</a></p>'
+    + '<p style="font-size:12px;color:#666;">Callback URL configured:<br><code>' + escapeHtml_(info.redirectUri) + '</code></p>'
     + '</div>'
   ).setWidth(460).setHeight(220);
 
@@ -149,7 +222,7 @@ function handleWithingsCallback_(e) {
 
   if (!code || !state || state !== expectedState) {
     return HtmlService.createHtmlOutput(
-      '<h3>Withings authorization failed</h3><p>Invalid or expired OAuth state parameter. Please start again from the Google Sheet menu.</p>'
+      '<h3>Withings authorization failed</h3><p>Invalid or expired OAuth state parameter. Please start again from the PWA Settings tab or Google Sheet menu.</p>'
     );
   }
 
@@ -173,7 +246,7 @@ function handleWithingsCallback_(e) {
   var json = JSON.parse(resp.getContentText());
   if (json.status !== 0 || !json.body || !json.body.access_token) {
     return HtmlService.createHtmlOutput(
-      '<h3>Withings token exchange failed</h3><pre>' + resp.getContentText() + '</pre>'
+      '<h3>Withings token exchange failed</h3><pre>' + escapeHtml_(resp.getContentText()) + '</pre>'
     );
   }
 
@@ -190,7 +263,7 @@ function handleWithingsCallback_(e) {
   return HtmlService.createHtmlOutput(
     '<div style="font-family:sans-serif;padding:24px;max-width:480px;margin:0 auto;">'
     + '<h2 style="color:#10b981;">Withings Connected</h2>'
-    + '<p>Tokens saved securely in Script Properties. You can close this tab and run <b>Backfill All Withings History</b> from your Google Sheet menu.</p>'
+    + '<p>Tokens saved securely in Script Properties. You can close this tab and run <b>Backfill All</b> (and <b>Enable 10:00 Daily Sync</b>) from your IronLedger PWA Settings tab.</p>'
     + '</div>'
   );
 }
@@ -205,7 +278,7 @@ function getValidWithingsAccessToken_() {
   var expiresAt = Number(props.getProperty('WITHINGS_EXPIRES_AT') || 0);
 
   if (!refreshToken) {
-    throw new Error('Withings is not connected yet. Run "Connect Withings" from the Google Sheet menu.');
+    throw new Error('Withings is not connected yet. Click "Connect Withings" in the PWA Settings tab (or Google Sheet menu).');
   }
 
   // Refresh if within 5 minutes of expiry
@@ -298,7 +371,7 @@ function syncWithingsMeasurements(opts) {
   }
 
   var parsed = parseWithingsMeasureGroups(allGroups);
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getSpreadsheet_();
   var result = upsertWeightRows_(ss, parsed);
 
   return {
@@ -334,7 +407,10 @@ function scheduledDailyWithingsSync() {
   syncWithingsMeasurements({ backfill: false });
 }
 
-function installWithingsDailyTrigger() {
+/**
+ * Core trigger installer usable from both the Web App API (no UI required) and Sheet menu.
+ */
+function installWithingsDailyTriggerCore_() {
   var triggers = ScriptApp.getProjectTriggers();
   triggers.forEach(function (t) {
     if (t.getHandlerFunction() === 'scheduledDailyWithingsSync') {
@@ -349,6 +425,15 @@ function installWithingsDailyTrigger() {
     .inTimezone('Europe/Berlin')
     .create();
 
+  return {
+    installed: true,
+    hour: 10,
+    timezone: 'Europe/Berlin'
+  };
+}
+
+function installWithingsDailyTrigger() {
+  installWithingsDailyTriggerCore_();
   SpreadsheetApp.getUi().alert(
     'Daily Trigger Installed',
     'Withings weight sync will now run automatically every day around 10:00 Europe/Berlin.',

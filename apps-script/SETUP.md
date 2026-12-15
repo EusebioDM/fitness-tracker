@@ -72,7 +72,9 @@ In your GitHub repository, go to **Settings → Secrets and variables → Action
    - Value: your Web app URL
 6. Save your **Deployment ID** as the GitHub Secret `APPS_SCRIPT_DEPLOYMENT_ID` (from Step 3).
    - From now on, every push to `apps-script/**` on `main` automatically runs `clasp push --force` and `clasp deploy -i "$APPS_SCRIPT_DEPLOYMENT_ID"` — updating your live Web App **without changing its URL**.
-7. Reload your Google Sheet, click **`🏋️ Fitness Tracker → Generate / Show API Secret`**, and copy your `API_SECRET`.
+7. Configure your API secret (and link your Sheet if standalone):
+   - **Standalone Apps Script project** (created at `script.google.com` instead of via Sheet **Extensions → Apps Script**): in **Project Settings → Script Properties**, add `SPREADSHEET_ID` (the Sheet ID from `docs.google.com/spreadsheets/d/<SPREADSHEET_ID>/edit`) and `API_SECRET` (any strong random token, e.g. `il_...`). No Google Sheets custom menu is required.
+   - **Container-bound project** (opened via Sheet **Extensions → Apps Script**): reload your Google Sheet, click **`🏋️ Fitness Tracker → Generate / Show API Secret`**, and copy your `API_SECRET`.
 
 ---
 
@@ -85,10 +87,10 @@ In your GitHub repository, go to **Settings → Secrets and variables → Action
 3. In Apps Script **Project Settings → Script Properties**, add:
    - `WITHINGS_CLIENT_ID`
    - `WITHINGS_CLIENT_SECRET`
-4. Back in your Google Sheet, run these items in order from **`🏋️ Fitness Tracker`**:
-   1. **Connect Withings** → click **Authorize Withings** and approve `user.metrics`.
-   2. **Backfill All Withings History** → imports your full scale weight & body-fat history into `Weight_Log!A:E` (leaving `F:F` untouched for the `BYROW` formula).
-   3. **Install Daily Sync Trigger (10:00)** → automatically pulls morning weigh-ins every day around 10:00 `Europe/Berlin`.
+4. Open your IronLedger PWA **Settings** tab (after connecting your Web App URL and API Secret in Step 7) and use the **Withings Scale Sync** card in order *(container-bound users can also use the Google Sheet **`🏋️ Fitness Tracker`** menu)*:
+   1. **Connect Withings** → opens the standalone authorization page; click **Authorize Withings** and approve `user.metrics`.
+   2. **Backfill All** → imports your full scale weight & body-fat history into `Weight_Log!A:E` (leaving `F:F` untouched for the `BYROW` formula).
+   3. **Enable 10:00 Daily Sync** → installs the daily trigger to pull morning weigh-ins every day around 10:00 `Europe/Berlin`.
 
 ---
 

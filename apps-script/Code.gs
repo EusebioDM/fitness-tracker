@@ -43,6 +43,16 @@ function menuShowOrGenerateApiSecret() {
  * HTTP Entry Points (doGet / doPost)
  * ============================================================================ */
 
+function getSpreadsheet_() {
+  var active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) return active;
+  var id = PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+  if (id && String(id).trim()) {
+    return SpreadsheetApp.openById(String(id).trim());
+  }
+  throw new Error('Spreadsheet not linked. Set SPREADSHEET_ID in Script Properties (or bind this script to your Sheet).');
+}
+
 function jsonResponse_(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
@@ -52,7 +62,7 @@ function jsonResponse_(obj) {
 function verifyToken_(token) {
   var expected = PropertiesService.getScriptProperties().getProperty('API_SECRET');
   if (!expected) {
-    throw new Error('API_SECRET is not configured yet. Open your Sheet -> 🏋️ Fitness Tracker -> Generate / Show API Secret.');
+    throw new Error('API_SECRET is not configured yet. Set API_SECRET in Project Settings -> Script Properties (or open your Sheet -> 🏋️ Fitness Tracker -> Generate / Show API Secret).');
   }
   if (!token || String(token) !== String(expected)) {
     throw new Error('Unauthorized: invalid API token');
@@ -69,6 +79,10 @@ function doGet(e) {
     }
 
     verifyToken_(e && e.parameter ? e.parameter.token : '');
+
+    if (action === 'withings_auth') {
+      return handleWithingsAuthWeb_();
+    }
 
     if (action === 'ping') {
       return jsonResponse_({
@@ -101,7 +115,7 @@ function doPost(e) {
     var payload = req.payload || {};
 
     lock.waitLock(25000);
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = getSpreadsheet_();
     var result;
 
     switch (action) {
@@ -125,6 +139,9 @@ function doPost(e) {
         break;
       case 'sync_withings':
         result = syncWithingsMeasurements({ backfill: Boolean(payload.backfill) });
+        break;
+      case 'install_withings_trigger':
+        result = installWithingsDailyTriggerCore_();
         break;
       case 'apply_weekly_adjustment':
         result = handleApplyWeeklyAdjustment_(ss, payload);
@@ -311,7 +328,7 @@ function readWeeklySummary_(ss) {
 }
 
 function buildBootstrapPayload_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getSpreadsheet_();
   var todayStr = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
   var cutoffDate = Utilities.formatDate(new Date(Date.now() - 45 * 86400000), TIMEZONE, 'yyyy-MM-dd');
 

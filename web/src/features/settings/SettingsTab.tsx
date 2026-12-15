@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Clock,
   Cloud,
+  ExternalLink,
   Eye,
   EyeOff,
   History,
@@ -12,6 +14,23 @@ import {
 } from 'lucide-react';
 import { useFitness } from '../../context/FitnessContext';
 import type { FitnessConfig, GoalMode } from '../../types/fitness';
+
+function buildWithingsAuthUrl(apiUrl: string, apiToken: string): string | null {
+  const trimmedUrl = apiUrl.trim();
+  const trimmedToken = apiToken.trim();
+  if (!trimmedUrl || !trimmedToken) return null;
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    parsed.searchParams.set('action', 'withings_auth');
+    parsed.searchParams.set('token', trimmedToken);
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export const SettingsTab: React.FC = () => {
   const {
@@ -24,6 +43,7 @@ export const SettingsTab: React.FC = () => {
     testConnection,
     updateConfig,
     syncWithings,
+    installWithingsTrigger,
     showToast,
   } = useFitness();
 
@@ -34,6 +54,7 @@ export const SettingsTab: React.FC = () => {
   const [testing, setTesting] = useState(false);
   const [savingConn, setSavingConn] = useState(false);
   const [syncingScale, setSyncingScale] = useState(false);
+  const [installingTrigger, setInstallingTrigger] = useState(false);
 
   const [cfg, setCfg] = useState<FitnessConfig>(data.config);
   const [savingCfg, setSavingCfg] = useState(false);
@@ -83,6 +104,21 @@ export const SettingsTab: React.FC = () => {
       setSyncingScale(false);
     }
   };
+
+  const handleInstallWithingsTrigger = async () => {
+    setInstallingTrigger(true);
+    try {
+      await installWithingsTrigger();
+    } finally {
+      setInstallingTrigger(false);
+    }
+  };
+
+  const withingsAuthUrl = !settings.demoMode
+    ? buildWithingsAuthUrl(settings.apiUrl, settings.apiToken)
+    : null;
+  const withingsDisabled =
+    settings.demoMode || !settings.apiUrl.trim() || !settings.apiToken.trim();
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -215,27 +251,60 @@ export const SettingsTab: React.FC = () => {
           <h2 className="text-sm font-semibold text-slate-100">Withings Scale Sync</h2>
         </div>
         <p className="text-xs leading-relaxed text-slate-400">
-          Direct OAuth2 runs inside your bound Google Apps Script with an automatic 10:00 daily
-          trigger. Trigger an on-demand pull anytime below:
+          Connect Withings OAuth2 and enable the automatic 10:00 daily sync directly from here, or
+          trigger an on-demand pull anytime:
         </p>
         <div className="grid grid-cols-2 gap-2">
+          {withingsAuthUrl ? (
+            <a
+              href={withingsAuthUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-sky-400/25 bg-sky-500/10 px-2.5 py-2 text-center text-xs font-semibold leading-tight text-sky-200 hover:bg-sky-500/20"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <span>Connect Withings</span>
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-sky-400/25 bg-sky-500/10 px-2.5 py-2 text-center text-xs font-semibold leading-tight text-sky-200 disabled:opacity-40"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <span>Connect Withings</span>
+            </button>
+          )}
           <button
             type="button"
-            disabled={syncingScale || settings.demoMode}
-            onClick={() => void handleWithings(false)}
-            className="flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 text-xs font-semibold text-slate-100 hover:bg-white/10 disabled:opacity-40"
+            disabled={installingTrigger || withingsDisabled}
+            onClick={() => void handleInstallWithingsTrigger()}
+            className="flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2 text-center text-xs font-semibold leading-tight text-slate-100 hover:bg-white/10 disabled:opacity-40"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncingScale ? 'animate-spin' : ''}`} />
-            Sync 14 Days
+            {installingTrigger ? (
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{installingTrigger ? 'Enabling…' : 'Enable 10:00 Daily Sync'}</span>
           </button>
           <button
             type="button"
-            disabled={syncingScale || settings.demoMode}
-            onClick={() => void handleWithings(true)}
-            className="flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 text-xs font-semibold text-slate-100 hover:bg-white/10 disabled:opacity-40"
+            disabled={syncingScale || withingsDisabled}
+            onClick={() => void handleWithings(false)}
+            className="flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2 text-center text-xs font-semibold leading-tight text-slate-100 hover:bg-white/10 disabled:opacity-40"
           >
-            <History className="h-3.5 w-3.5" />
-            Backfill All
+            <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${syncingScale ? 'animate-spin' : ''}`} />
+            <span>Sync 14 Days</span>
+          </button>
+          <button
+            type="button"
+            disabled={syncingScale || withingsDisabled}
+            onClick={() => void handleWithings(true)}
+            className="flex min-h-10 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2 text-center text-xs font-semibold leading-tight text-slate-100 hover:bg-white/10 disabled:opacity-40"
+          >
+            <History className="h-3.5 w-3.5 shrink-0" />
+            <span>Backfill All</span>
           </button>
         </div>
       </section>
