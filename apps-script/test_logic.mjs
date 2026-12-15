@@ -6,13 +6,34 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Load LeanBulk.gs and Withings.gs into an isolated VM sandbox (exact Apps Script code)
-const sandbox = { console, Math, Date, Object, Array, Number, String, Boolean, isFinite };
+// Load Code.gs and Withings.gs into an isolated VM sandbox (exact Apps Script code)
+const sandbox = {
+  console,
+  Math,
+  Date,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  JSON,
+  Error,
+  isFinite,
+  encodeURIComponent,
+  SpreadsheetApp: {
+    flush() {}
+  },
+  Utilities: {
+    formatDate(date) {
+      return new Date(date).toISOString().slice(0, 10);
+    }
+  }
+};
 vm.createContext(sandbox);
 
-const leanBulkSrc = fs.readFileSync(path.join(__dirname, 'LeanBulk.gs'), 'utf8');
+const codeSrc = fs.readFileSync(path.join(__dirname, 'Code.gs'), 'utf8');
 const withingsSrc = fs.readFileSync(path.join(__dirname, 'Withings.gs'), 'utf8');
-vm.runInContext(leanBulkSrc, sandbox, { filename: 'LeanBulk.gs' });
+vm.runInContext(codeSrc, sandbox, { filename: 'Code.gs' });
 vm.runInContext(withingsSrc, sandbox, { filename: 'Withings.gs' });
 
 let passed = 0;
@@ -30,167 +51,46 @@ function test(name, fn) {
   }
 }
 
-console.log('Running IronLedger Apps Script logic tests...\n');
+console.log('Running IronLedger Apps Script thin-bridge & Withings tests...\n');
 
-// 1. ISO week start calculations
-test('getIsoWeekStart returns Monday for mid-week date', () => {
-  assert.equal(sandbox.getIsoWeekStart('2026-12-16'), '2026-12-14'); // Wed -> Mon
-});
-
-test('getIsoWeekStart returns Monday for Sunday', () => {
-  assert.equal(sandbox.getIsoWeekStart('2026-12-20'), '2026-12-14'); // Sun -> Mon
-});
-
-test('getIsoWeekStart returns same day for Monday', () => {
-  assert.equal(sandbox.getIsoWeekStart('2026-12-14'), '2026-12-14');
-});
-
-// 2. Rolling 7-day average
-test('computeRolling7dAvg computes trailing 7-day window and sorts ascending', () => {
-  const res = sandbox.computeRolling7dAvg([
-    { date: '2026-12-03', weight_kg: 76.0 },
-    { date: '2026-12-01', weight_kg: 75.0 },
-    { date: '2026-12-02', weight_kg: 75.5 },
-    { date: '2026-12-09', weight_kg: 77.0 } // 8 days after Dec 1 -> only Dec 3 & Dec 9 in window (Dec 3..9 = 7 days)
-  ]);
-  assert.equal(res[0].date, '2026-12-01');
-  assert.equal(res[0].rolling_7d_avg, 75.0);
-  assert.equal(res[1].rolling_7d_avg, 75.25);
-  assert.equal(res[2].rolling_7d_avg, 75.5);
-  assert.equal(res[3].rolling_7d_avg, 76.5);
-});
-
-// 3. Weekly summaries & lean bulk algorithm
-const defaultCfg = {
-  target_weekly_gain_kg: 0.15,
-  target_gain_min_kg: 0.10,
-  target_gain_max_kg: 0.20,
-  daily_calories_target: 2600,
-  max_weekly_kcal_step: 150,
-  min_weighins_per_week: 4,
-  min_food_days_per_week: 5
-};
-
-function makeWeekNutrition(mondayStr, days, kcal, protein = 155) {
-  const out = [];
-  const start = new Date(`${mondayStr}T00:00:00Z`);
-  for (let i = 0; i < days; i++) {
-    const d = new Date(start.getTime() + i * 86400000).toISOString().slice(0, 10);
-    out.push({ date: d, calories: kcal, protein_g: protein });
+// 1. Code.gs VM parse & thin-bridge surface verification
+test('Code.gs parses cleanly in VM and exposes HTTP + sheet handlers', () => {
+  const requiredFns = [
+    'onOpen',
+    'doGet',
+    'doPost',
+    'buildBootstrapPayload_',
+    'readWeightLog_',
+    'readWeeklySummary_',
+    'writeWeeklySummaryRows_',
+    'handleWriteWeeklySummary_',
+    'upsertWeightRows_',
+    'handleLogWeight_',
+    'handleUpdateConfig_',
+    'handleApplyWeeklyAdjustment_',
+    'handleSaveRoutines_',
+    'handleDeleteNutrition_',
+    'handleLogWorkoutSets_',
+    'handleLogNutrition_'
+  ];
+  for (const fn of requiredFns) {
+    assert.equal(typeof sandbox[fn], 'function', `Expected ${fn} to be a function`);
   }
-  return out;
-}
-
-function makeWeekWeights(mondayStr, weights) {
-  const start = new Date(`${mondayStr}T00:00:00Z`);
-  return weights.map((w, i) => ({
-    date: new Date(start.getTime() + i * 86400000).toISOString().slice(0, 10),
-    weight_kg: w
-  }));
-}
-
-test('first week has insufficient_data because there is no prior week delta', () => {
-  const weights = makeWeekWeights('2026-11-30', [75.0, 75.1, 75.0, 75.1, 75.0]);
-  const food = makeWeekNutrition('2026-11-30', 6, 2600);
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  assert.equal(res.length, 1);
-  assert.equal(res[0].status, 'insufficient_data');
-  assert.equal(res[0].recommended_calories, 2600);
 });
 
-test('on_track when weekly gain is inside [+0.10, +0.20] kg/week', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.15, 75.15, 75.15, 75.15])
-  ];
-  const food = [
-    ...makeWeekNutrition('2026-11-30', 5, 2600),
-    ...makeWeekNutrition('2026-12-07', 5, 2600)
-  ];
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  assert.equal(res[1].weight_delta_kg, 0.15);
-  assert.equal(res[1].status, 'on_track');
-  assert.equal(res[1].recommended_calories, 2600);
+test('Apps Script has zero lean-bulk math (LeanBulk.gs removed, no server-side recompute)', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, 'LeanBulk.gs')), false, 'LeanBulk.gs must be deleted');
+  assert.equal(codeSrc.includes('computeWeeklySummaries'), false);
+  assert.equal(codeSrc.includes('computeRolling7dAvg'), false);
+  assert.equal(codeSrc.includes('recomputeWeeklySummarySheet'), false);
+  assert.equal(withingsSrc.includes('recomputeWeeklySummarySheet'), false);
 });
 
-test('increase_kcal when gaining too slowly (0.00 kg/wk -> +150 kcal clamped)', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.0, 75.0, 75.0, 75.0])
-  ];
-  const food = [
-    ...makeWeekNutrition('2026-11-30', 6, 2600),
-    ...makeWeekNutrition('2026-12-07', 6, 2600)
-  ];
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  // (0.15 - 0.00) * 1100 = 165 -> clamped to 150 -> rounded to 150 -> 2750
-  assert.equal(res[1].status, 'increase_kcal');
-  assert.equal(res[1].recommended_calories, 2750);
-});
-
-test('increase_kcal rounds to nearest 25 kcal when under clamp', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.08, 75.08, 75.08, 75.08])
-  ];
-  const food = makeWeekNutrition('2026-12-07', 5, 2600);
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  // (0.15 - 0.08) * 1100 = 77 -> nearest 25 = 75 -> 2675
-  assert.equal(res[1].status, 'increase_kcal');
-  assert.equal(res[1].recommended_calories, 2675);
-});
-
-test('decrease_kcal when gaining too fast (+0.35 kg/wk -> -150 kcal clamped)', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.35, 75.35, 75.35, 75.35])
-  ];
-  const food = makeWeekNutrition('2026-12-07', 6, 2650);
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  // (0.15 - 0.35) * 1100 = -220 -> clamped to -150 -> 2450
-  assert.equal(res[1].status, 'decrease_kcal');
-  assert.equal(res[1].recommended_calories, 2450);
-});
-
-test('insufficient_data gate blocks adjustment when weigh-ins < 4', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.5, 75.5, 75.5]) // only 3 weigh-ins
-  ];
-  const food = makeWeekNutrition('2026-12-07', 6, 2600);
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  assert.equal(res[1].weigh_ins, 3);
-  assert.equal(res[1].status, 'insufficient_data');
-  assert.equal(res[1].recommended_calories, 2600);
-});
-
-test('insufficient_data gate blocks adjustment when food days < 5', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-30', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [75.5, 75.5, 75.5, 75.5])
-  ];
-  const food = makeWeekNutrition('2026-12-07', 4, 2600); // only 4 food days
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  assert.equal(res[1].food_days, 4);
-  assert.equal(res[1].status, 'insufficient_data');
-  assert.equal(res[1].recommended_calories, 2600);
-});
-
-test('non-consecutive week gap does not produce false delta', () => {
-  const weights = [
-    ...makeWeekWeights('2026-11-16', [75.0, 75.0, 75.0, 75.0]),
-    ...makeWeekWeights('2026-12-07', [76.0, 76.0, 76.0, 76.0])
-  ];
-  const food = makeWeekNutrition('2026-12-07', 6, 2600);
-  const res = sandbox.computeWeeklySummaries(weights, food, defaultCfg);
-  assert.equal(res[1].weight_delta_kg, null);
-  assert.equal(res[1].status, 'insufficient_data');
-});
-
-// 4. Withings measure decoding & deduplication
+// 2. Withings measure decoding & deduplication
 test('decodeWithingsValue decodes negative exponents accurately', () => {
   assert.equal(sandbox.decodeWithingsValue(76450, -3), 76.45);
   assert.equal(sandbox.decodeWithingsValue(148, -1), 14.8);
+  assert.equal(sandbox.decodeWithingsValue(80, 0), 80);
 });
 
 test('parseWithingsMeasureGroups extracts weight & fat_pct and picks earliest morning weigh-in per day', () => {
@@ -230,6 +130,293 @@ test('parseWithingsMeasureGroups extracts weight & fat_pct and picks earliest mo
   assert.equal(parsed[0].fat_pct, 15.2); // merged from evening measurement since morning had none
   assert.equal(parsed[0].source, 'withings');
   assert.equal(parsed[0].external_id, 'withings_201');
+});
+
+test('parseWithingsMeasureGroups sorts multi-day records ascending and preserves morning fat_pct', () => {
+  const utcFmt = (sec) => new Date(sec * 1000).toISOString().slice(0, 10);
+  const day2Morning = Math.floor(Date.parse('2026-12-15T06:30:00Z') / 1000);
+  const day2Evening = Math.floor(Date.parse('2026-12-15T21:00:00Z') / 1000);
+  const day1Morning = Math.floor(Date.parse('2026-12-13T07:00:00Z') / 1000);
+
+  const parsed = sandbox.parseWithingsMeasureGroups([
+    {
+      grpid: 302,
+      category: 1,
+      date: day2Evening,
+      measures: [
+        { type: 1, value: 77000, unit: -3 },
+        { type: 6, value: 160, unit: -1 }
+      ]
+    },
+    {
+      grpid: 301,
+      category: 1,
+      date: day2Morning,
+      measures: [
+        { type: 1, value: 76400, unit: -3 },
+        { type: 6, value: 149, unit: -1 }
+      ]
+    },
+    {
+      grpid: 300,
+      category: 1,
+      date: day1Morning,
+      measures: [{ type: 1, value: 76100, unit: -3 }]
+    },
+    {
+      grpid: 303,
+      category: 1,
+      date: day1Morning,
+      measures: [{ type: 6, value: 150, unit: -1 }] // fat only, no weight -> ignored
+    }
+  ], utcFmt);
+
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].date, '2026-12-13');
+  assert.equal(parsed[0].weight_kg, 76.1);
+  assert.equal(parsed[0].fat_pct, null);
+  assert.equal(parsed[1].date, '2026-12-15');
+  assert.equal(parsed[1].weight_kg, 76.4);
+  assert.equal(parsed[1].fat_pct, 14.9);
+});
+
+// 3. Critical Code.gs safety invariants
+test('handleUpdateConfig_ never overwrites protected daily_protein_target (Config!B8)', () => {
+  const writtenCells = [];
+  const configRows = [
+    ['key', 'value', 'notes'],
+    ['daily_calories_target', 2600, ''],
+    ['daily_protein_target', 152, 'formula in B8']
+  ];
+  const mockSs = {
+    getSheetByName() {
+      return {
+        getDataRange: () => ({ getValues: () => configRows }),
+        getRange: (row, col) => ({
+          setValue(val) {
+            writtenCells.push({ row, col, val });
+            configRows[row - 1][col - 1] = val;
+          }
+        })
+      };
+    }
+  };
+
+  const res = sandbox.handleUpdateConfig_(mockSs, {
+    daily_calories_target: 2700,
+    daily_protein_target: 999
+  });
+
+  assert.deepEqual(Array.from(res.updatedKeys), ['daily_calories_target']);
+  assert.equal(writtenCells.length, 1);
+  assert.equal(writtenCells[0].row, 2);
+  assert.equal(configRows[2][1], 152);
+});
+
+test('upsertWeightRows_ touches ONLY columns A:E (never col F) and sorts ascending by date', () => {
+  const ops = [];
+  const existingData = [
+    ['2026-12-14', 76.4, 15.0, 'withings', 'withings_1']
+  ];
+  const mockSheet = {
+    getLastRow: () => 2,
+    getRange(row, col, numRows, numCols) {
+      ops.push({ row, col, numRows, numCols });
+      assert.equal(col, 1, 'Weight_Log range must start at col A');
+      assert.equal(numCols, 5, 'Weight_Log range must span ONLY 5 columns (A:E), never F');
+      return {
+        getValues: () => existingData,
+        clearContent() {},
+        setValues(rows) {
+          mockSheet._written = rows;
+        }
+      };
+    }
+  };
+  const mockSs = { getSheetByName: () => mockSheet };
+
+  const res = sandbox.upsertWeightRows_(mockSs, [
+    { date: '2026-12-12', weight_kg: 76.1, fat_pct: 14.9, source: 'manual', external_id: '' }
+  ]);
+
+  assert.equal(res.inserted, 1);
+  assert.equal(res.total, 2);
+  assert.equal(mockSheet._written[0][0], '2026-12-12');
+  assert.equal(mockSheet._written[1][0], '2026-12-14');
+});
+
+test('handleSaveRoutines_ formats column F as plain text (@) before writing values', () => {
+  const callOrder = [];
+  const mockSheet = {
+    getLastRow: () => 1,
+    getRange(row, col, numRows, numCols) {
+      return {
+        clearContent() { callOrder.push('clear'); },
+        setNumberFormat(fmt) {
+          assert.equal(col, 6);
+          assert.equal(numCols, 1);
+          assert.equal(fmt, '@');
+          callOrder.push('format_col_F');
+        },
+        setValues(vals) {
+          assert.equal(col, 1);
+          assert.equal(numCols, 8);
+          assert.equal(vals[0][5], '6-8');
+          callOrder.push('setValues');
+        }
+      };
+    }
+  };
+  const mockSs = { getSheetByName: () => mockSheet };
+
+  sandbox.handleSaveRoutines_(mockSs, {
+    routines: [{ routine_id: 'upper_a', routine_name: 'Upper A', exercise_name: 'Bench', target_reps: '6-8' }]
+  });
+
+  assert.deepEqual(callOrder, ['format_col_F', 'setValues']);
+});
+
+test('handleDeleteNutrition_ never deletes header row 1', () => {
+  const deletedRows = [];
+  const mockSheet = {
+    getLastRow: () => 3,
+    getRange: (row, col, numRows, numCols) => {
+      assert.equal(row, 2);
+      assert.equal(col, 1);
+      assert.equal(numRows, 2);
+      assert.equal(numCols, 1);
+      return { getValues: () => [['meal_1'], ['meal_2']] };
+    },
+    deleteRow(rowIndex) {
+      assert.ok(rowIndex >= 2, 'Must never delete row 1');
+      deletedRows.push(rowIndex);
+    }
+  };
+  const mockSs = { getSheetByName: () => mockSheet };
+
+  const missing = sandbox.handleDeleteNutrition_(mockSs, { id: 'id' });
+  assert.equal(missing.deleted, false);
+  assert.deepEqual(deletedRows, []);
+
+  const hit = sandbox.handleDeleteNutrition_(mockSs, { id: 'meal_1' });
+  assert.equal(hit.deleted, true);
+  assert.deepEqual(deletedRows, [2]);
+});
+
+test('writeWeeklySummaryRows_ replaces Weekly_Summary!A2:J and handleApplyWeeklyAdjustment_ persists both calories and summaries', () => {
+  let summaryWritten = null;
+  const configRows = [
+    ['key', 'value', 'notes'],
+    ['daily_calories_target', 2600, '']
+  ];
+  const mockSheets = {
+    Config: {
+      getDataRange: () => ({ getValues: () => configRows }),
+      getRange: (row, col) => ({
+        setValue(val) { configRows[row - 1][col - 1] = val; }
+      })
+    },
+    Weekly_Summary: {
+      getLastRow: () => 2,
+      getRange(row, col, numRows, numCols) {
+        assert.equal(row, 2);
+        assert.equal(col, 1);
+        assert.equal(numCols, 10);
+        return {
+          clearContent() {},
+          setValues(rows) { summaryWritten = rows; }
+        };
+      }
+    }
+  };
+  const mockSs = { getSheetByName: (name) => mockSheets[name] };
+
+  const res = sandbox.handleApplyWeeklyAdjustment_(mockSs, {
+    calories: 2725,
+    weeklySummary: [{
+      week_start: '2026-12-07',
+      weigh_ins: 5,
+      avg_weight_kg: 76.2,
+      weight_delta_kg: 0.05,
+      food_days: 6,
+      avg_calories: 2590,
+      avg_protein_g: 158.4,
+      target_calories: 2725,
+      recommended_calories: 2725,
+      status: 'on_track'
+    }]
+  });
+
+  assert.equal(res.daily_calories_target, 2725);
+  assert.equal(res.weeklySummaryWritten, 1);
+  assert.equal(configRows[1][1], 2725);
+  assert.equal(summaryWritten.length, 1);
+  assert.equal(summaryWritten[0][0], '2026-12-07');
+  assert.equal(summaryWritten[0][9], 'on_track');
+});
+
+test('handleLogWeight_ writes Weight_Log!A:E and persists optional payload.weeklySummary', () => {
+  let summaryWritten = null;
+  const weightRows = [['date', 'weight_kg', 'fat_pct', 'source', 'external_id', 'rolling_7d_avg']];
+  const configRows = [['key', 'value', 'notes'], ['daily_calories_target', 2600, '']];
+  const mockSheets = {
+    Config: {
+      getDataRange: () => ({ getValues: () => configRows })
+    },
+    Weight_Log: {
+      getLastRow: () => 1,
+      getDataRange: () => ({ getValues: () => weightRows }),
+      getRange(row, col, numRows, numCols) {
+        assert.equal(col, 1);
+        assert.equal(numCols, 5);
+        return {
+          getValues: () => [],
+          clearContent() {},
+          setValues(rows) {
+            rows.forEach((r) => weightRows.push([...r, 76.5]));
+          }
+        };
+      }
+    },
+    Weekly_Summary: {
+      getLastRow: () => 1,
+      getRange(row, col, numRows, numCols) {
+        assert.equal(row, 2);
+        assert.equal(col, 1);
+        assert.equal(numCols, 10);
+        return {
+          clearContent() {},
+          setValues(rows) { summaryWritten = rows; }
+        };
+      }
+    }
+  };
+  const mockSs = { getSheetByName: (name) => mockSheets[name] };
+
+  const res = sandbox.handleLogWeight_(mockSs, {
+    date: '2026-12-15',
+    weight_kg: 76.5,
+    fat_pct: 14.8,
+    weeklySummary: [{
+      week_start: '2026-12-14',
+      weigh_ins: 1,
+      avg_weight_kg: 76.5,
+      weight_delta_kg: null,
+      food_days: 1,
+      avg_calories: 2600,
+      avg_protein_g: 155,
+      target_calories: 2600,
+      recommended_calories: 2600,
+      status: 'insufficient_data'
+    }]
+  });
+
+  assert.equal(res.upsert.inserted, 1);
+  assert.equal(res.weeklySummaryWritten, 1);
+  assert.equal(res.weightLog.length, 1);
+  assert.equal(res.weightLog[0].rolling_7d_avg, 76.5);
+  assert.equal(summaryWritten.length, 1);
+  assert.equal(summaryWritten[0][3], '');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

@@ -74,10 +74,11 @@ Columns: `week_start | weigh_ins | avg_weight_kg | weight_delta_kg | food_days |
 
 - `week_start`: Monday (`YYYY-MM-DD`, ISO week start)
 - `status`: `on_track | increase_kcal | decrease_kcal | insufficient_data`
+- Computed exclusively client-side in TypeScript (`web/src/lib/leanBulk.ts`) and persisted back to `Weekly_Summary!A2:J` via the thin Apps Script bridge (`write_weekly_summary`, `log_weight`, or `apply_weekly_adjustment`).
 
 ---
 
-## 2. Lean Bulk Calorie Adjustment Algorithm
+## 2. Lean Bulk Calorie Adjustment Algorithm (`web/src/lib/leanBulk.ts`)
 
 Given ISO Monday-to-Sunday weeks:
 1. Compute `avg_weight_kg` for each week from `Weight_Log` entries in that week, and `weigh_ins` count.

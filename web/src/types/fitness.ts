@@ -93,6 +93,19 @@ export interface BootstrapData {
   serverTime: string;
 }
 
+export interface RawBootstrapData {
+  today?: string;
+  config: FitnessConfig;
+  routines?: RoutineExercise[];
+  recentWorkouts?: WorkoutSetLog[];
+  lastExerciseSets?: Record<string, WorkoutSetLog[]>;
+  nutritionToday?: NutritionEntry[];
+  nutritionRecent?: NutritionEntry[];
+  weightLog?: WeightEntry[];
+  weeklySummary?: WeeklySummaryRow[];
+  serverTime?: string;
+}
+
 export interface ConnectionSettings {
   apiUrl: string;
   apiToken: string;
@@ -107,7 +120,8 @@ export type MutationAction =
   | 'log_weight'
   | 'update_config'
   | 'sync_withings'
-  | 'apply_weekly_adjustment';
+  | 'apply_weekly_adjustment'
+  | 'write_weekly_summary';
 
 export interface PendingMutation {
   id: string;

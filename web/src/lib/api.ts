@@ -1,4 +1,4 @@
-import type { BootstrapData, MutationAction } from '../types/fitness';
+import type { MutationAction, RawBootstrapData } from '../types/fitness';
 
 export interface ApiResponse<T = unknown> {
   ok: boolean;
@@ -42,13 +42,13 @@ export async function pingApi(apiUrl: string, apiToken: string): Promise<{ ok: b
   return data;
 }
 
-export async function fetchBootstrap(apiUrl: string, apiToken: string): Promise<BootstrapData> {
+export async function fetchBootstrap(apiUrl: string, apiToken: string): Promise<RawBootstrapData> {
   const url = buildUrl(apiUrl, { action: 'bootstrap', token: apiToken });
   const resp = await fetchWithTimeout(url, { method: 'GET' }, 25000);
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
   }
-  const data = (await resp.json()) as BootstrapData & { ok: boolean; error?: string };
+  const data = (await resp.json()) as RawBootstrapData & { ok: boolean; error?: string };
   if (!data.ok) {
     throw new Error(data.error || 'Bootstrap failed');
   }

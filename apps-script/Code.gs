@@ -1,5 +1,9 @@
 /**
- * IronLedger — Google Sheets JSON API & Custom Menu (Google Apps Script)
+ * IronLedger — Thin Google Sheets JSON API & Custom Menu (Google Apps Script)
+ *
+ * This script is a thin Sheet I/O + Withings OAuth bridge. All lean-bulk math,
+ * rolling-average fallback, and weekly summary calculations live exclusively in
+ * TypeScript in the PWA (`web/src/lib/leanBulk.ts`).
  *
  * CORS Strategy:
  * Browser PWAs send POST with Content-Type: text/plain;charset=utf-8 and body
@@ -13,7 +17,6 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('🏋️ Fitness Tracker')
     .addItem('Generate / Show API Secret', 'menuShowOrGenerateApiSecret')
-    .addItem('Recompute Weekly Summary', 'menuRecomputeWeeklySummary')
     .addSeparator()
     .addItem('Connect Withings', 'startWithingsAuth')
     .addItem('Sync Recent Withings (14d)', 'menuSyncWithingsRecent')
@@ -32,15 +35,6 @@ function menuShowOrGenerateApiSecret() {
   SpreadsheetApp.getUi().alert(
     'IronLedger API Secret',
     'Paste this token into your PWA Settings tab:\n\n' + secret,
-    SpreadsheetApp.getUi().ButtonSet.OK
-  );
-}
-
-function menuRecomputeWeeklySummary() {
-  var summaries = recomputeWeeklySummarySheet();
-  SpreadsheetApp.getUi().alert(
-    'Weekly Summary Updated',
-    'Computed ' + summaries.length + ' week(s).',
     SpreadsheetApp.getUi().ButtonSet.OK
   );
 }
@@ -134,6 +128,9 @@ function doPost(e) {
         break;
       case 'apply_weekly_adjustment':
         result = handleApplyWeeklyAdjustment_(ss, payload);
+        break;
+      case 'write_weekly_summary':
+        result = handleWriteWeeklySummary_(ss, payload);
         break;
       default:
         throw new Error('Unknown POST action: ' + action);
@@ -285,47 +282,47 @@ function readWeightLog_(ss) {
       rolling_7d_avg: toNum_(r[5], null)
     });
   }
-  return computeRolling7dAvg(rows);
+  return rows;
 }
 
-function buildLastExerciseSets_(workouts) {
-  // Group sets by exercise_name -> latest session_id/date
-  var byEx = {};
-  workouts.forEach(function (w) {
-    if (!w.exercise_name) return;
-    if (!byEx[w.exercise_name]) byEx[w.exercise_name] = [];
-    byEx[w.exercise_name].push(w);
-  });
-
-  var lastMap = {};
-  Object.keys(byEx).forEach(function (ex) {
-    var list = byEx[ex].sort(function (a, b) {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      return (b.timestamp || '').localeCompare(a.timestamp || '');
+function readWeeklySummary_(ss) {
+  var sheet = ss.getSheetByName('Weekly_Summary');
+  if (!sheet) return [];
+  var values = sheet.getDataRange().getValues();
+  var rows = [];
+  for (var i = 1; i < values.length; i++) {
+    var r = values[i];
+    var weekStart = normalizeDateCell_(r[0]);
+    if (!weekStart) continue;
+    rows.push({
+      week_start: weekStart,
+      weigh_ins: toNum_(r[1], 0),
+      avg_weight_kg: toNum_(r[2], null),
+      weight_delta_kg: toNum_(r[3], null),
+      food_days: toNum_(r[4], 0),
+      avg_calories: toNum_(r[5], null),
+      avg_protein_g: toNum_(r[6], null),
+      target_calories: toNum_(r[7], 0),
+      recommended_calories: toNum_(r[8], 0),
+      status: String(r[9] || 'insufficient_data')
     });
-    var latestSession = list[0].session_id || list[0].date;
-    lastMap[ex] = list
-      .filter(function (s) { return (s.session_id || s.date) === latestSession; })
-      .sort(function (a, b) { return a.set_num - b.set_num; });
-  });
-  return lastMap;
+  }
+  return rows;
 }
 
 function buildBootstrapPayload_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var todayStr = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
-  var cutoffDate = Utilities.formatDate(new Date(Date.now() - 35 * 86400000), TIMEZONE, 'yyyy-MM-dd');
+  var cutoffDate = Utilities.formatDate(new Date(Date.now() - 45 * 86400000), TIMEZONE, 'yyyy-MM-dd');
 
   var config = readConfigMap_(ss);
   var routines = readRoutines_(ss);
   var allWorkouts = readWorkoutLog_(ss);
   var allNutrition = readNutritionLog_(ss);
   var weightLog = readWeightLog_(ss);
-  var weeklySummary = computeWeeklySummaries(weightLog, allNutrition, config);
+  var weeklySummary = readWeeklySummary_(ss);
 
   var recentWorkouts = allWorkouts.slice(-500);
-  var lastExerciseSets = buildLastExerciseSets_(allWorkouts);
-  var nutritionToday = allNutrition.filter(function (m) { return m.date === todayStr; });
   var nutritionRecent = allNutrition.filter(function (m) { return m.date >= cutoffDate; });
 
   return {
@@ -334,8 +331,6 @@ function buildBootstrapPayload_() {
     config: config,
     routines: routines,
     recentWorkouts: recentWorkouts,
-    lastExerciseSets: lastExerciseSets,
-    nutritionToday: nutritionToday,
     nutritionRecent: nutritionRecent,
     weightLog: weightLog,
     weeklySummary: weeklySummary,
@@ -466,6 +461,46 @@ function handleDeleteNutrition_(ss, payload) {
 }
 
 /**
+ * Replace Weekly_Summary!A2:J with pre-computed summary rows sent by the PWA.
+ */
+function writeWeeklySummaryRows_(ss, rows) {
+  var sheet = ss.getSheetByName('Weekly_Summary');
+  if (!sheet) throw new Error('Weekly_Summary tab not found');
+
+  var list = Array.isArray(rows) ? rows : [];
+  var lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    sheet.getRange(2, 1, lastRow - 1, 10).clearContent();
+  }
+
+  if (list.length > 0) {
+    var outRows = list.map(function (s) {
+      return [
+        normalizeDateCell_(s.week_start),
+        toNum_(s.weigh_ins, 0),
+        (s.avg_weight_kg === null || s.avg_weight_kg === undefined || s.avg_weight_kg === '') ? '' : toNum_(s.avg_weight_kg, ''),
+        (s.weight_delta_kg === null || s.weight_delta_kg === undefined || s.weight_delta_kg === '') ? '' : toNum_(s.weight_delta_kg, ''),
+        toNum_(s.food_days, 0),
+        (s.avg_calories === null || s.avg_calories === undefined || s.avg_calories === '') ? '' : toNum_(s.avg_calories, ''),
+        (s.avg_protein_g === null || s.avg_protein_g === undefined || s.avg_protein_g === '') ? '' : toNum_(s.avg_protein_g, ''),
+        toNum_(s.target_calories, 0),
+        toNum_(s.recommended_calories, 0),
+        String(s.status || 'insufficient_data')
+      ];
+    });
+    sheet.getRange(2, 1, outRows.length, 10).setValues(outRows);
+  }
+  SpreadsheetApp.flush();
+
+  return { written: list.length };
+}
+
+function handleWriteWeeklySummary_(ss, payload) {
+  var rows = Array.isArray(payload.weeklySummary) ? payload.weeklySummary : [];
+  return writeWeeklySummaryRows_(ss, rows);
+}
+
+/**
  * Upsert weight entries into Weight_Log!A:E ONLY (NEVER writes column F!).
  * Keeps rows sorted ascending by date so F1 BYROW and Config!B8 stay accurate.
  */
@@ -547,12 +582,16 @@ function handleLogWeight_(ss, payload) {
     external_id: payload.external_id || ''
   }]);
 
-  var summaries = recomputeWeeklySummarySheet();
+  var summaryWrite = null;
+  if (Array.isArray(payload.weeklySummary)) {
+    summaryWrite = writeWeeklySummaryRows_(ss, payload.weeklySummary);
+  }
+
   return {
     upsert: res,
+    weeklySummaryWritten: summaryWrite ? summaryWrite.written : 0,
     config: readConfigMap_(ss),
-    weightLog: readWeightLog_(ss),
-    weeklySummary: summaries
+    weightLog: readWeightLog_(ss)
   };
 }
 
@@ -578,16 +617,20 @@ function handleUpdateConfig_(ss, payload) {
 }
 
 function handleApplyWeeklyAdjustment_(ss, payload) {
-  var summaries = recomputeWeeklySummarySheet();
-  var latest = summaries.length > 0 ? summaries[summaries.length - 1] : null;
-  var newKcal = toNum_(payload.calories, latest ? latest.recommended_calories : null);
+  var newKcal = toNum_(payload.calories, null);
   if (!newKcal || newKcal < 1200) throw new Error('Invalid calorie target');
 
-  handleUpdateConfig_(ss, { daily_calories_target: Math.round(newKcal) });
-  var updatedSummaries = recomputeWeeklySummarySheet();
+  var roundedKcal = Math.round(newKcal);
+  handleUpdateConfig_(ss, { daily_calories_target: roundedKcal });
+
+  var summaryWrite = null;
+  if (Array.isArray(payload.weeklySummary)) {
+    summaryWrite = writeWeeklySummaryRows_(ss, payload.weeklySummary);
+  }
+
   return {
-    daily_calories_target: Math.round(newKcal),
-    config: readConfigMap_(ss),
-    weeklySummary: updatedSummaries
+    daily_calories_target: roundedKcal,
+    weeklySummaryWritten: summaryWrite ? summaryWrite.written : 0,
+    config: readConfigMap_(ss)
   };
 }

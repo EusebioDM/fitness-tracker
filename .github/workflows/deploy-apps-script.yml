@@ -1,0 +1,75 @@
+name: Deploy Apps Script Backend
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "apps-script/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "apps-script-deploy"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Apps Script unit tests
+        run: node apps-script/test_logic.mjs
+
+      - name: Check clasp secrets configuration
+        id: check_secrets
+        env:
+          CLASP_CLASPRC_JSON: ${{ secrets.CLASP_CLASPRC_JSON }}
+          APPS_SCRIPT_ID: ${{ secrets.APPS_SCRIPT_ID }}
+        run: |
+          if [ -z "$CLASP_CLASPRC_JSON" ] || [ -z "$APPS_SCRIPT_ID" ]; then
+            echo "::notice::Skipping Apps Script auto-deploy because CLASP_CLASPRC_JSON and/or APPS_SCRIPT_ID GitHub Secrets are not configured yet. Follow apps-script/SETUP.md for the 1-time clasp setup."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push & deploy via clasp
+        if: steps.check_secrets.outputs.configured == 'true'
+        working-directory: apps-script
+        env:
+          CLASP_CLASPRC_JSON: ${{ secrets.CLASP_CLASPRC_JSON }}
+          APPS_SCRIPT_ID: ${{ secrets.APPS_SCRIPT_ID }}
+          APPS_SCRIPT_DEPLOYMENT_ID: ${{ secrets.APPS_SCRIPT_DEPLOYMENT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$CLASP_CLASPRC_JSON" > "$HOME/.clasprc.json"
+          chmod 600 "$HOME/.clasprc.json"
+
+          node -e '
+            const fs = require("node:fs");
+            const scriptId = (process.env.APPS_SCRIPT_ID || "").trim();
+            fs.writeFileSync(".clasp.json", JSON.stringify({ scriptId, rootDir: "." }, null, 2) + "\n", { mode: 0o600 });
+          '
+
+          npx --yes @google/clasp@2.4.2 push --force
+
+          if [ -n "${APPS_SCRIPT_DEPLOYMENT_ID:-}" ]; then
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            npx --yes @google/clasp@2.4.2 deploy -i "$APPS_SCRIPT_DEPLOYMENT_ID" -d "CI deploy ${SHORT_SHA}"
+          else
+            echo "::notice::Pushed Apps Script files successfully. Add APPS_SCRIPT_DEPLOYMENT_ID to GitHub Secrets (see apps-script/SETUP.md) so CI also updates your live Web App deployment in place without changing its URL."
+          fi
+
+      - name: Clean up temporary clasp credentials
+        if: always()
+        run: rm -f "$HOME/.clasprc.json" apps-script/.clasp.json

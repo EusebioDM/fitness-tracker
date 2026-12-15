@@ -17,7 +17,7 @@ function decodeWithingsValue(value, unit) {
 
 /**
  * Parse Withings measuregrps payload into normalized daily weigh-in records.
- * Keeps the latest weigh-in per calendar day (in timezone Europe/Berlin or UTC offset helper).
+ * Keeps the earliest morning weigh-in per calendar day (in timezone Europe/Berlin or UTC offset helper).
  */
 function parseWithingsMeasureGroups(measuregrps, formatDateFn) {
   var dateFormatter = formatDateFn || function (epochSec) {
@@ -300,7 +300,6 @@ function syncWithingsMeasurements(opts) {
   var parsed = parseWithingsMeasureGroups(allGroups);
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var result = upsertWeightRows_(ss, parsed);
-  recomputeWeeklySummarySheet();
 
   return {
     fetched_groups: allGroups.length,

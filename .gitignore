@@ -11,6 +11,9 @@ dist/
 .env.local
 .env.*.local
 *.secret.json
+.clasp.json
+apps-script/.clasp.json
+.clasprc.json
 
 # OS & editor files
 .DS_Store

@@ -6,6 +6,7 @@ import type {
   MutationAction,
   NutritionEntry,
   PendingMutation,
+  RawBootstrapData,
   RoutineExercise,
   WeightEntry,
   WorkoutSetLog,
@@ -55,9 +56,10 @@ interface FitnessContextValue {
 
 const FitnessContext = createContext<FitnessContextValue | null>(null);
 
-function rebuildLastExerciseSets(workouts: WorkoutSetLog[]): Record<string, WorkoutSetLog[]> {
+export function rebuildLastExerciseSets(workouts: WorkoutSetLog[]): Record<string, WorkoutSetLog[]> {
   const byEx = new Map<string, WorkoutSetLog[]>();
   for (const s of workouts) {
+    if (!s.exercise_name) continue;
     const arr = byEx.get(s.exercise_name) ?? [];
     arr.push(s);
     byEx.set(s.exercise_name, arr);
@@ -76,6 +78,31 @@ function rebuildLastExerciseSets(workouts: WorkoutSetLog[]): Record<string, Work
   return map;
 }
 
+export function normalizeBootstrap(raw: RawBootstrapData): BootstrapData {
+  const today = getLocalDateStr();
+  const config = raw.config;
+  const routines = raw.routines ?? [];
+  const recentWorkouts = raw.recentWorkouts ?? [];
+  const nutritionRecent = raw.nutritionRecent ?? [];
+  const weightLog = computeRolling7dAvg(raw.weightLog ?? []);
+  const lastExerciseSets = rebuildLastExerciseSets(recentWorkouts);
+  const nutritionToday = nutritionRecent.filter((m) => m.date === today);
+  const weeklySummary = computeWeeklySummaries(weightLog, nutritionRecent, config);
+
+  return {
+    today,
+    config,
+    routines,
+    recentWorkouts,
+    lastExerciseSets,
+    nutritionToday,
+    nutritionRecent,
+    weightLog,
+    weeklySummary,
+    serverTime: raw.serverTime ?? new Date().toISOString(),
+  };
+}
+
 export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [settings, setSettings] = useState<ConnectionSettings>(() => loadConnectionSettings());
   const [data, setData] = useState<BootstrapData>(() => {
@@ -83,7 +110,8 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (s.demoMode || !s.apiUrl) {
       return buildDemoBootstrap();
     }
-    return loadCachedBootstrap() ?? buildDemoBootstrap();
+    const cached = loadCachedBootstrap();
+    return cached ? normalizeBootstrap(cached) : buildDemoBootstrap();
   });
   const [queue, setQueue] = useState<PendingMutation[]>(() => loadPendingQueue());
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -186,7 +214,8 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         const flushed = await flushQueue(activeSettings);
         if (!flushed) return false;
-        const fresh = await fetchBootstrap(activeSettings.apiUrl, activeSettings.apiToken);
+        const raw = await fetchBootstrap(activeSettings.apiUrl, activeSettings.apiToken);
+        const fresh = normalizeBootstrap(raw);
         persistData(fresh, false);
         setLastSyncedAt(new Date().toISOString());
         setLastError(null);
@@ -430,6 +459,7 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
           weight_kg: newRec.weight_kg,
           fat_pct: newRec.fat_pct,
           source: 'manual',
+          weeklySummary: nextWeekly,
         },
         true,
       );
@@ -485,7 +515,14 @@ export const FitnessProvider: React.FC<{ children: React.ReactNode }> = ({ child
         settings.demoMode,
       );
       showToast(`Daily target adjusted to ${rounded.toLocaleString()} kcal`, 'success');
-      await enqueueAndSync('apply_weekly_adjustment', { calories: rounded }, true);
+      await enqueueAndSync(
+        'apply_weekly_adjustment',
+        {
+          calories: rounded,
+          weeklySummary: nextWeekly,
+        },
+        true,
+      );
     },
     [data, settings.demoMode, persistData, showToast, enqueueAndSync],
   );
